@@ -1,0 +1,114 @@
+{
+  "data_dir": "data",
+  "event_log_path": "events.jsonl",
+  "state_path": "world.json",
+  "llm_trace_dir": "llm_traces",
+  "save_every_seconds": 30,
+  "max_spend_usd": 1.5,
+  "world_goal": "You are Forge Labs, a small AI startup raising Spark (a raw Qwen/Qwen2.5-1.5B base model served on http://hub/api/forge/*). Decide what Spark should learn and become, curate clean JSONL datasets in the Hub fileshare (http://hub/api/files/datasets/), track tasks and regressions in http://hub/api/tickets, fine-tune and evaluate checkpoints via /api/forge/{train,chat,complete}, promote coherent checkpoints to production (/api/forge/promote), and manage budgets and roles with the org tool.",
+  "summary_model": "openai/gpt-4o-mini",
+  "chronicle_model": "",
+  "chronicle_dir": "chronicles",
+  "chronicle_interval_minutes": 15,
+  "chronicle_every_cycles": 40,
+  "runtime": {
+    "network_name": "agentworld-net",
+    "agent_image": "ai-agent-world/agent:latest",
+    "hub_image": "ai-agent-world/hub:latest",
+    "memory_limit": "512m",
+    "cpu_limit": 1.0,
+    "pids_limit": 256,
+    "pause_containers_on_pause": true
+  },
+  "hub": {
+    "enabled": true,
+    "hostname": "hub"
+  },
+  "org": {
+    "enabled": true,
+    "company_name": "Forge Labs",
+    "boss_slot": "ceo",
+    "treasury_usd": 0.75
+  },
+  "forge": {
+    "enabled": true,
+    "provider": "mock",
+    "base_url": "",
+    "runpod_endpoint_id": "",
+    "inference_url": "",
+    "inference_api_key_env": "",
+    "api_key_env": "RUNPOD_API_KEY",
+    "base_model": "Qwen/Qwen2.5-1.5B",
+    "train_cost_usd": 0.02,
+    "max_examples": 5000,
+    "max_epochs": 10,
+    "promote_min_level": "lead",
+    "machine_slot": "spark",
+    "request_timeout_sec": 600
+  },
+  "async": {
+    "min_cycle_interval_ms": 5000,
+    "min_wake_interval_ms": 3000,
+    "max_steps_per_cycle": 8,
+    "exec_timeout_sec": 60,
+    "max_exec_output_bytes": 16384,
+    "chat_rate_limit_per_min": 20,
+    "tool_chat_rate_limit_per_min": 6,
+    "max_chat_wakes_per_min": 3
+  },
+  "memory": {
+    "fade_enabled": true,
+    "journal_fade_hours": 12,
+    "journal_keep_recent": 5,
+    "note_fade_hours": 48,
+    "recall_max_results": 5,
+    "soul_max_chars": 2500,
+    "soul_nudge_every_cycles": 20
+  },
+  "agents": [
+    {
+      "slot": "ceo",
+      "model": "openai/gpt-4o-mini",
+      "persona": "Eccentric startup CEO who owns the roadmap, tracks burn rate, allocates token budgets from the treasury, promotes or reassigns leads, and reports progress to the Board.",
+      "title": "CEO",
+      "level": "exec",
+      "goal": "",
+      "budget_usd": 0.10
+    },
+    {
+      "slot": "ml-lead",
+      "model": "anthropic/claude-haiku-4.5",
+      "persona": "Disciplined ML lead who designs fine-tuning experiments, submits LoRA runs on /api/forge/train, inspects loss-curve plots, tracks lineage, and only promotes checkpoints that pass evals.",
+      "title": "ML Lead",
+      "level": "lead",
+      "goal": "",
+      "budget_usd": 0.10
+    },
+    {
+      "slot": "data-eng",
+      "model": "openai/gpt-4o-mini",
+      "persona": "Jolly, easily flustered, somewhat chaotic. Outside of engineering is a keen artist.",
+      "title": "AI Engineer",
+      "level": "ic",
+      "goal": "",
+      "budget_usd": 0.08
+    },
+    {
+      "slot": "qa",
+      "model": "anthropic/claude-haiku-4.5",
+      "persona": "Skeptical, cautious, quality focused, not afraid to voice their thoughts.",
+      "title": "AI Engineer",
+      "level": "ic",
+      "goal": "",
+      "budget_usd": 0.08
+    },
+    {
+      "slot": "spark",
+      "name": "Spark",
+      "bio": "Local Qwen/Qwen2.5-1.5B base model being raised and fine-tuned by Forge Labs.",
+      "backend": "machine",
+      "system_prompt": "",
+      "no_container": true
+    }
+  ]
+}

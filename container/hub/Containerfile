@@ -1,0 +1,35 @@
+ARG GO_IMAGE=docker.io/library/golang:1.24-bookworm
+FROM ${GO_IMAGE} AS builder
+
+WORKDIR /src
+COPY go.mod ./
+COPY proto ./proto
+COPY cmd/hub ./cmd/hub
+COPY cmd/wmsg-bridge ./cmd/wmsg-bridge
+
+RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -ldflags="-s -w" -o /out/hub ./cmd/hub 2>/dev/null || \
+    (sed -i 's/^go .*/go 1.24/' go.mod && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/hub ./cmd/hub)
+RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -ldflags="-s -w" -o /out/wmsg-bridge ./cmd/wmsg-bridge 2>/dev/null || \
+    (sed -i 's/^go .*/go 1.24/' go.mod && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/wmsg-bridge ./cmd/wmsg-bridge)
+
+FROM docker.io/library/debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      git \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /out/hub /usr/local/bin/hub
+COPY --from=builder /out/wmsg-bridge /usr/local/bin/wmsg-bridge
+
+RUN groupadd -g 1000 hub \
+    && useradd -u 1000 -g 1000 -m -d /home/hub -s /usr/sbin/nologin hub \
+    && mkdir -p /data/git \
+    && chown -R 1000:1000 /data \
+    && printf '127.0.0.1 localhost\n::1 localhost\n' > /etc/hosts
+
+VOLUME ["/data"]
+EXPOSE 80
+USER hub
+CMD ["/usr/local/bin/hub", "-listen", ":80", "-data", "/data"]
