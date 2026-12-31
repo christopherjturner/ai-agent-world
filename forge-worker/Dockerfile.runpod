@@ -2,7 +2,8 @@ FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
 
 WORKDIR /app
 COPY forge-worker/requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt "runpod>=1.7"
+RUN pip uninstall -y torchvision torchaudio || true \
+    && pip install --no-cache-dir -r requirements.txt "runpod>=1.7"
 
 COPY forge-worker/server.py forge-worker/rp_handler.py ./
 
@@ -11,5 +12,7 @@ ENV FORGE_ADAPTER_DIR=/runpod-volume/adapters
 ENV FORGE_BASE_MODEL=Qwen/Qwen2.5-1.5B
 ENV FORGE_PRELOAD=0
 ENV PYTHONUNBUFFERED=1
+
+RUN python -c "import torch, transformers, peft, server, rp_handler"
 
 CMD ["python", "-u", "rp_handler.py"]
