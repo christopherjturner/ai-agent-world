@@ -8,9 +8,9 @@ Defaults to **`Qwen/Qwen2.5-1.5B`** (with automatic ChatML template fallback for
 Scales to `$0/hr` when idle and keeps adapters + cached model weights on a Network Volume.
 
 1. Create a **10–20 GB RunPod Network Volume** (e.g. `forge-vol`).
-2. Build & push the Serverless image:
+2. Build & push the Serverless image from the repo root:
    ```bash
-   docker build -f Dockerfile.runpod -t <docker-user>/forge-worker:latest .
+   docker build -f forge-worker/Dockerfile.runpod -t <docker-user>/forge-worker:latest .
    docker push <docker-user>/forge-worker:latest
    ```
 3. Create a **RunPod Serverless Endpoint** using that image:

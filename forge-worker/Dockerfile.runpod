@@ -1,10 +1,10 @@
 FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
 
 WORKDIR /app
-COPY requirements.txt ./
+COPY forge-worker/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt "runpod>=1.7"
 
-COPY server.py rp_handler.py ./
+COPY forge-worker/server.py forge-worker/rp_handler.py ./
 
 ENV HF_HOME=/runpod-volume/hf
 ENV FORGE_ADAPTER_DIR=/runpod-volume/adapters
