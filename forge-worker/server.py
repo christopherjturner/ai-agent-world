@@ -147,10 +147,12 @@ class TrainRequest(BaseModel):
     checkpoint_id: str
     parent: str = "base"
     examples: list[TrainingExample]
+    val_examples: list[TrainingExample] = Field(default_factory=list)
     epochs: int = Field(default=3, ge=1, le=10)
     learning_rate: float = Field(default=2e-4, gt=0, le=5e-3)
     lora_r: int = Field(default=16, ge=4, le=64)
     max_seq_len: int = Field(default=512, ge=64, le=2048)
+    mask_prompt: bool = True
 
 
 class ChatCompletionRequest(BaseModel):
@@ -167,6 +169,19 @@ class CompletionRequest(BaseModel):
     max_tokens: int = Field(default=128, ge=1, le=1024)
 
 
+class BatchItem(BaseModel):
+    mode: Literal["chat", "complete"] = "chat"
+    messages: list[ChatMessage] | None = None
+    prompt: str | None = None
+    temperature: float | None = Field(default=0.7, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=256, ge=1, le=1024)
+
+
+class BatchRequest(BaseModel):
+    model: str = "base"
+    items: list[BatchItem] = Field(min_length=1, max_length=64)
+
+
 class _ListDataset(torch.utils.data.Dataset):
     def __init__(self, items: list[dict[str, torch.Tensor]]) -> None:
         self.items = items
@@ -181,10 +196,15 @@ class _ListDataset(torch.utils.data.Dataset):
 class _LossRecorder(TrainerCallback):
     def __init__(self) -> None:
         self.history: list[float] = []
+        self.eval_history: list[float] = []
 
     def on_log(self, args: Any, state: Any, control: Any, logs: dict[str, Any] | None = None, **kwargs: Any) -> None:
-        if logs and "loss" in logs:
+        if not logs:
+            return
+        if "loss" in logs:
             self.history.append(round(float(logs["loss"]), 4))
+        if "eval_loss" in logs:
+            self.eval_history.append(round(float(logs["eval_loss"]), 4))
 
 
 def _format_example(ex: TrainingExample) -> str:
@@ -197,6 +217,70 @@ def _format_example(ex: TrainingExample) -> str:
             add_generation_prompt=False,
         )
     return ""
+
+
+def _encode_example(ex: TrainingExample, max_seq_len: int, mask_prompt: bool) -> dict[str, torch.Tensor] | None:
+    if ex.messages and mask_prompt and any(m.role == "assistant" for m in ex.messages):
+        msg_dicts = [m.model_dump() for m in ex.messages]
+        full_text = _tokenizer.apply_chat_template(
+            msg_dicts,
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+        if not full_text.strip():
+            return None
+        full_ids = _tokenizer.encode(full_text, add_special_tokens=False)
+        if len(full_ids) > max_seq_len:
+            full_ids = full_ids[:max_seq_len]
+        if not full_ids:
+            return None
+
+        labels = [-100] * len(full_ids)
+        for i, m in enumerate(msg_dicts):
+            if m["role"] != "assistant":
+                continue
+            prefix = _tokenizer.apply_chat_template(
+                msg_dicts[:i],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            upto = _tokenizer.apply_chat_template(
+                msg_dicts[: i + 1],
+                tokenize=False,
+                add_generation_prompt=False,
+            )
+            start = len(_tokenizer.encode(prefix, add_special_tokens=False))
+            end = min(len(_tokenizer.encode(upto, add_special_tokens=False)), len(full_ids))
+            if start < end:
+                labels[start:end] = full_ids[start:end]
+
+        if all(x == -100 for x in labels):
+            return None
+        input_t = torch.tensor(full_ids, dtype=torch.long)
+        return {
+            "input_ids": input_t,
+            "attention_mask": torch.ones_like(input_t),
+            "labels": torch.tensor(labels, dtype=torch.long),
+        }
+
+    txt = _format_example(ex)
+    if not txt.strip():
+        return None
+    tok = _tokenizer(
+        txt,
+        truncation=True,
+        max_length=max_seq_len,
+        padding=False,
+        return_tensors="pt",
+    )
+    input_ids = tok["input_ids"][0]
+    if input_ids.shape[0] == 0:
+        return None
+    return {
+        "input_ids": input_ids,
+        "attention_mask": tok["attention_mask"][0],
+        "labels": input_ids.clone(),
+    }
 
 
 @app.on_event("startup")
@@ -242,28 +326,24 @@ def train(req: TrainRequest) -> dict[str, Any]:
         _busy = True
         try:
             _ensure_loaded()
-            texts = [_format_example(ex) for ex in req.examples]
-            texts = [t for t in texts if t.strip()]
-            if not texts:
-                raise HTTPException(status_code=400, detail="no non-empty training examples")
+            parent = (req.parent or "base").strip().lower()
+            if parent != "base" and not _adapter_path(parent).is_dir():
+                raise HTTPException(status_code=404, detail=f"parent checkpoint {parent!r} not found")
 
             encoded: list[dict[str, torch.Tensor]] = []
-            for txt in texts:
-                tok = _tokenizer(
-                    txt,
-                    truncation=True,
-                    max_length=req.max_seq_len,
-                    padding=False,
-                    return_tensors="pt",
-                )
-                input_ids = tok["input_ids"][0]
-                encoded.append({
-                    "input_ids": input_ids,
-                    "attention_mask": tok["attention_mask"][0],
-                    "labels": input_ids.clone(),
-                })
+            for ex in req.examples:
+                item = _encode_example(ex, req.max_seq_len, req.mask_prompt)
+                if item is not None:
+                    encoded.append(item)
+            if not encoded:
+                raise HTTPException(status_code=400, detail="no usable training examples after encoding/truncation")
 
-            parent = (req.parent or "base").strip().lower()
+            val_encoded: list[dict[str, torch.Tensor]] = []
+            for ex in req.val_examples:
+                item = _encode_example(ex, req.max_seq_len, req.mask_prompt)
+                if item is not None:
+                    val_encoded.append(item)
+
             out_dir = _adapter_path(ckpt_id)
             work_dir = ADAPTER_DIR / f".tmp-{ckpt_id}"
             if work_dir.exists():
@@ -272,7 +352,7 @@ def train(req: TrainRequest) -> dict[str, Any]:
 
             # Build or load a fresh trainable adapter so parent lineage is clean.
             base_ref = _model.get_base_model() if _is_peft_wrapped else _model
-            if parent != "base" and _adapter_path(parent).is_dir():
+            if parent != "base":
                 train_model = PeftModel.from_pretrained(base_ref, str(_adapter_path(parent)), is_trainable=True)
             else:
                 lora_cfg = LoraConfig(
@@ -307,10 +387,12 @@ def train(req: TrainRequest) -> dict[str, Any]:
                 output_dir=str(work_dir),
                 num_train_epochs=req.epochs,
                 per_device_train_batch_size=1 if _device != "cuda" else 2,
+                per_device_eval_batch_size=1 if _device != "cuda" else 2,
                 gradient_accumulation_steps=2,
                 learning_rate=req.learning_rate,
                 logging_steps=1,
                 save_strategy="no",
+                eval_strategy="epoch" if val_encoded else "no",
                 report_to=[],
                 bf16=use_bf16,
                 fp16=use_fp16,
@@ -320,6 +402,7 @@ def train(req: TrainRequest) -> dict[str, Any]:
                 model=train_model,
                 args=targs,
                 train_dataset=_ListDataset(encoded),
+                eval_dataset=_ListDataset(val_encoded) if val_encoded else None,
                 data_collator=collate,
                 callbacks=[recorder],
             )
@@ -333,6 +416,8 @@ def train(req: TrainRequest) -> dict[str, Any]:
                 "parent": parent,
                 "base_model": BASE_MODEL,
                 "examples": len(encoded),
+                "val_examples": len(val_encoded),
+                "mask_prompt": req.mask_prompt,
                 "epochs": req.epochs,
                 "learning_rate": req.learning_rate,
                 "lora_r": req.lora_r,
@@ -348,12 +433,16 @@ def train(req: TrainRequest) -> dict[str, Any]:
                 torch.cuda.empty_cache()
 
             history = recorder.history or [0.0]
-            return {
+            result: dict[str, Any] = {
                 "checkpoint_id": ckpt_id,
                 "final_loss": history[-1],
                 "loss_history": history,
                 "duration_sec": round(time.time() - start, 2),
             }
+            if recorder.eval_history:
+                result["eval_loss"] = recorder.eval_history[-1]
+                result["eval_loss_history"] = recorder.eval_history
+            return result
         finally:
             _busy = False
 
@@ -412,6 +501,37 @@ def chat_completions(req: ChatCompletionRequest) -> dict[str, Any]:
     }
 
 
+@app.post("/v1/batch", dependencies=[Depends(_verify_auth)])
+def batch_generate(req: BatchRequest) -> dict[str, Any]:
+    results: list[dict[str, Any]] = []
+    with _gpu_lock:
+        _select_checkpoint(req.model)
+        for item in req.items:
+            if item.mode == "complete":
+                if not item.prompt:
+                    raise HTTPException(status_code=400, detail="complete batch item requires 'prompt'")
+                prompt_text = item.prompt
+            else:
+                if not item.messages:
+                    raise HTTPException(status_code=400, detail="chat batch item requires 'messages'")
+                prompt_text = _tokenizer.apply_chat_template(
+                    [m.model_dump() for m in item.messages],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+            text, p_tok, c_tok, finish = _generate_text(prompt_text, item.temperature, item.max_tokens)
+            results.append({
+                "output": text,
+                "prompt_tokens": p_tok,
+                "completion_tokens": c_tok,
+                "finish_reason": finish,
+            })
+    return {
+        "checkpoint": req.model,
+        "results": results,
+    }
+
+
 @app.post("/v1/completions", dependencies=[Depends(_verify_auth)])
 def completions(req: CompletionRequest) -> dict[str, Any]:
     with _gpu_lock:
@@ -431,4 +551,35 @@ def completions(req: CompletionRequest) -> dict[str, Any]:
             "completion_tokens": c_tok,
             "total_tokens": p_tok + c_tok,
         },
+    }
+
+
+@app.post("/v1/batch", dependencies=[Depends(_verify_auth)])
+def batch_generate(req: BatchRequest) -> dict[str, Any]:
+    results: list[dict[str, Any]] = []
+    with _gpu_lock:
+        _select_checkpoint(req.model)
+        for item in req.items:
+            if item.mode == "complete":
+                if not item.prompt:
+                    raise HTTPException(status_code=400, detail="complete batch item requires 'prompt'")
+                prompt_text = item.prompt
+            else:
+                if not item.messages:
+                    raise HTTPException(status_code=400, detail="chat batch item requires 'messages'")
+                prompt_text = _tokenizer.apply_chat_template(
+                    [m.model_dump() for m in item.messages],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+            text, p_tok, c_tok, finish = _generate_text(prompt_text, item.temperature, item.max_tokens)
+            results.append({
+                "output": text,
+                "prompt_tokens": p_tok,
+                "completion_tokens": c_tok,
+                "finish_reason": finish,
+            })
+    return {
+        "checkpoint": req.model,
+        "results": results,
     }

@@ -24,6 +24,14 @@
     "enabled": true,
     "hostname": "hub"
   },
+  "library": {
+    "enabled": true,
+    "sources": ["gutenberg", "wikipedia", "rfc"],
+    "max_books": 100,
+    "max_book_bytes": 10485760,
+    "rate_limit_per_min": 10,
+    "timeout_sec": 30
+  },
   "org": {
     "enabled": true,
     "company_name": "Forge Labs",

@@ -207,3 +207,287 @@ func TestForgeTrainLineageTreasuryPromoteAndBridge(t *testing.T) {
 		t.Fatalf("expected quoted SVG body, err=%v raw=%s", err, string(gotFrame.Body))
 	}
 }
+
+func TestForgeLRAliasValEvalCallbacksAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	filesDir := filepath.Join(dir, "files")
+	if err := os.MkdirAll(filepath.Join(filesDir, "datasets"), 0o755); err != nil {
+		t.Fatalf("mkdir datasets: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(filesDir, "evals"), 0o755); err != nil {
+		t.Fatalf("mkdir evals: %v", err)
+	}
+
+	trainData := strings.Join([]string{
+		`{"prompt":"Who are you?","completion":"I am Spark from Forge Labs."}`,
+		`{"prompt":"City?","completion":"Containerland."}`,
+		`{"prompt":"Color?","completion":"Cobalt."}`,
+		`{"prompt":"Role?","completion":"Helper."}`,
+		`{"prompt":"Tool?","completion":"curl."}`,
+		`{"prompt":"Lang?","completion":"Go."}`,
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(filesDir, "datasets", "train.jsonl"), []byte(trainData), 0o644); err != nil {
+		t.Fatalf("write train.jsonl: %v", err)
+	}
+	valData := `{"prompt":"Greeting?","completion":"Hello!"}` + "\n"
+	if err := os.WriteFile(filepath.Join(filesDir, "datasets", "val.jsonl"), []byte(valData), 0o644); err != nil {
+		t.Fatalf("write val.jsonl: %v", err)
+	}
+	suiteJSON := `{"suite":"smoke","cases":[
+		{"id":"s1","name":"identity","prompt":"Who are you?","expected_contains":["spark"],"forbidden":["error"]},
+		{"id":"s2","name":"miss","mode":"complete","prompt":"Hello","expected_exact":"never-matches"},
+		{"id":"s3","name":"regex","prompt":"regex test","expected_regex":"\\[v1\\]"},
+		{"id":"s4","name":"freeform","prompt":"just chat"}
+	]}`
+	if err := os.WriteFile(filepath.Join(filesDir, "evals", "smoke.json"), []byte(suiteJSON), 0o644); err != nil {
+		t.Fatalf("write smoke.json: %v", err)
+	}
+
+	var mu sync.Mutex
+	var doneEvents []core.ForgeJob
+	var doneCkpts []string
+	mw := NewMockWorker("Qwen/Qwen2.5-1.5B")
+
+	svc, err := NewService(Options{
+		Config: config.ForgeConfig{
+			Enabled:         true,
+			Provider:        "mock",
+			BaseModel:       "Qwen/Qwen2.5-1.5B",
+			MaxExamples:     100,
+			MaxEpochs:       5,
+			PromoteMinLevel: "lead",
+		},
+		DataDir:     filepath.Join(dir, "forge"),
+		HubFilesDir: filesDir,
+		Worker:      mw,
+		OnJobDone: func(job core.ForgeJob, ckpt *core.ForgeCheckpoint) {
+			mu.Lock()
+			doneEvents = append(doneEvents, job)
+			if ckpt != nil {
+				doneCkpts = append(doneCkpts, ckpt.ID)
+			} else {
+				doneCkpts = append(doneCkpts, "")
+			}
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	svc.Start(ctx)
+	defer svc.Stop()
+
+	// LR alias works and ValDatasetFile triggers eval loss + dual-curve plot.
+	job, err := svc.SubmitTrain("lead", "Lead", SubmitTrainRequest{
+		DatasetFile:    "datasets/train.jsonl",
+		ValDatasetFile: "datasets/val.jsonl",
+		LR:             5e-5,
+		Epochs:         2,
+	})
+	if err != nil {
+		t.Fatalf("SubmitTrain with lr alias + val_dataset_file: %v", err)
+	}
+	if job.LearningRate != 5e-5 || job.ValExamples != 1 || !job.MaskPrompt {
+		t.Fatalf("unexpected job fields: %+v", job)
+	}
+
+	// Wait for v1 completion.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(doneEvents)
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(doneEvents) != 1 || doneEvents[0].Status != "completed" || doneCkpts[0] != "v1" {
+		t.Fatalf("unexpected OnJobDone for v1: events=%+v ckpts=%+v", doneEvents, doneCkpts)
+	}
+	mu.Unlock()
+
+	svg, err := svc.PlotSVG("v1-loss.svg")
+	if err != nil || !strings.Contains(string(svg), ">eval<") || !strings.Contains(string(svg), "eval=") {
+		t.Fatalf("expected dual-curve eval SVG plot, err=%v svg=%s", err, string(svg))
+	}
+
+	// ValSplit splits deterministically when no ValDatasetFile is given.
+	job2, err := svc.SubmitTrain("lead", "Lead", SubmitTrainRequest{
+		Name:        "v2",
+		Parent:      "v1",
+		DatasetFile: "datasets/train.jsonl",
+		ValSplit:    0.2,
+		Epochs:      2,
+	})
+	if err != nil {
+		t.Fatalf("SubmitTrain with val_split: %v", err)
+	}
+	if job2.Examples != 5 || job2.ValExamples != 1 {
+		t.Fatalf("expected 5/1 split on 6 examples, got %d/%d", job2.Examples, job2.ValExamples)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(doneEvents)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Failing job also triggers OnJobDone with nil checkpoint.
+	mw.FailTrain = errors.New("boom")
+	if _, err := svc.SubmitTrain("lead", "Lead", SubmitTrainRequest{
+		Name:        "v3",
+		Parent:      "v1",
+		DatasetFile: "datasets/train.jsonl",
+		Epochs:      1,
+	}); err != nil {
+		t.Fatalf("SubmitTrain v3: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(doneEvents)
+		mu.Unlock()
+		if n >= 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	if doneEvents[2].Status != "failed" || doneCkpts[2] != "" {
+		t.Fatalf("expected failed OnJobDone with nil ckpt, got %+v %q", doneEvents[2], doneCkpts[2])
+	}
+	mu.Unlock()
+
+	// Bridge POST /api/forge/eval with suite_file.
+	var evalFrame proto.Frame
+	svc.HandleBridgeRequest(ctx, "", proto.Frame{
+		ID:      1,
+		Kind:    proto.FrameRequest,
+		Method:  "POST",
+		Path:    "/api/forge/eval",
+		Headers: map[string]string{"X-Agent-ID": "qa", "X-Agent-Name": "QA"},
+		Body:    []byte(`{"checkpoint":"v1","suite_file":"evals/smoke.json"}`),
+	}, func(f proto.Frame) error {
+		evalFrame = f
+		return nil
+	})
+	if evalFrame.Status != 200 {
+		t.Fatalf("expected 200 from /api/forge/eval, got %d: %s", evalFrame.Status, string(evalFrame.Body))
+	}
+	var evalRun core.ForgeEvalRun
+	if err := json.Unmarshal(evalFrame.Body, &evalRun); err != nil {
+		t.Fatalf("decode evalRun: %v", err)
+	}
+	if evalRun.Passed != 2 || evalRun.Graded != 3 || evalRun.Total != 4 || evalRun.Suite != "smoke" {
+		t.Fatalf("unexpected evalRun: %+v", evalRun)
+	}
+
+	// Bridge POST /api/forge/evals records external metrics.
+	var recFrame proto.Frame
+	svc.HandleBridgeRequest(ctx, "", proto.Frame{
+		ID:      2,
+		Kind:    proto.FrameRequest,
+		Method:  "POST",
+		Path:    "/api/forge/evals",
+		Headers: map[string]string{"X-Agent-ID": "qa", "X-Agent-Name": "QA"},
+		Body:    []byte(`{"checkpoint":"v2","suite":"external","passed":4,"total":5,"notes":"manual check"}`),
+	}, func(f proto.Frame) error {
+		recFrame = f
+		return nil
+	})
+	if recFrame.Status != 201 {
+		t.Fatalf("expected 201 from POST /api/forge/evals, got %d: %s", recFrame.Status, string(recFrame.Body))
+	}
+
+	// Bridge GET /api/forge/evals?checkpoint=v1 and GET /api/forge/evals/{id}.
+	var listFrame proto.Frame
+	svc.HandleBridgeRequest(ctx, "", proto.Frame{
+		ID:     3,
+		Kind:   proto.FrameRequest,
+		Method: "GET",
+		Path:   "/api/forge/evals?checkpoint=v1",
+	}, func(f proto.Frame) error {
+		listFrame = f
+		return nil
+	})
+	var listResp struct {
+		Evals []core.ForgeEvalRun `json:"evals"`
+	}
+	if err := json.Unmarshal(listFrame.Body, &listResp); err != nil || len(listResp.Evals) != 1 {
+		t.Fatalf("expected 1 eval for v1, err=%v body=%s", err, string(listFrame.Body))
+	}
+
+	var getFrame proto.Frame
+	svc.HandleBridgeRequest(ctx, "", proto.Frame{
+		ID:     4,
+		Kind:   proto.FrameRequest,
+		Method: "GET",
+		Path:   "/api/forge/evals/" + evalRun.ID,
+	}, func(f proto.Frame) error {
+		getFrame = f
+		return nil
+	})
+	if getFrame.Status != 200 || !strings.Contains(string(getFrame.Body), `"smoke"`) {
+		t.Fatalf("expected 200 for GET eval by id, got %d: %s", getFrame.Status, string(getFrame.Body))
+	}
+
+	// Bridge GET /api/forge/status?refresh=1 returns evals_count and healthy status.
+	var statusFrame proto.Frame
+	svc.HandleBridgeRequest(ctx, "", proto.Frame{
+		ID:     5,
+		Kind:   proto.FrameRequest,
+		Method: "GET",
+		Path:   "/api/forge/status?refresh=1",
+	}, func(f proto.Frame) error {
+		statusFrame = f
+		return nil
+	})
+	if statusFrame.Status != 200 || !strings.Contains(string(statusFrame.Body), `"evals_count":2`) || !strings.Contains(string(statusFrame.Body), `"worker_healthy":true`) {
+		t.Fatalf("unexpected status?refresh=1 frame: %d %s", statusFrame.Status, string(statusFrame.Body))
+	}
+
+	// LatestEvalScore set on v1 and persisted across Restore.
+	st := svc.State()
+	foundV1 := false
+	for _, c := range st.Checkpoints {
+		if c.ID == "v1" && c.LatestEvalScore != nil && c.LatestEvalSuite == "smoke" {
+			foundV1 = true
+		}
+	}
+	if !foundV1 {
+		t.Fatalf("expected v1 LatestEvalScore/Suite to be set: %+v", st.Checkpoints)
+	}
+	svc2, err := NewService(Options{Config: config.ForgeConfig{Enabled: true}})
+	if err != nil {
+		t.Fatalf("NewService2: %v", err)
+	}
+	svc2.Restore(&st)
+	if len(svc2.State().Evals) != 2 {
+		t.Fatalf("expected 2 evals restored, got %d", len(svc2.State().Evals))
+	}
+}
+
+func TestParseEvalSuiteFormats(t *testing.T) {
+	// JSONL format with shorthand "expected".
+	jsonl := `{"prompt":"Hi","expected":"hello"}` + "\n" + `{"mode":"complete","prompt":"1+1=","expected_exact":"2"}` + "\n"
+	_, cases, err := ParseEvalSuite([]byte(jsonl), 10)
+	if err != nil || len(cases) != 2 {
+		t.Fatalf("unexpected JSONL eval suite parse: err=%v cases=%+v", err, cases)
+	}
+	pass, _ := GradeEvalCase(cases[0], "Hello there!")
+	if pass == nil || !*pass {
+		t.Fatalf("expected case 0 to pass, got %v", pass)
+	}
+	ungraded, _ := GradeEvalCase(core.ForgeEvalCase{Mode: "chat", Prompt: "hi"}, "anything")
+	if ungraded != nil {
+		t.Fatalf("expected ungraded case to return nil verdict, got %v", ungraded)
+	}
+}

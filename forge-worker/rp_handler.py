@@ -17,9 +17,11 @@ os.environ.setdefault("FORGE_ADAPTER_DIR", "/runpod-volume/adapters")
 os.environ.setdefault("FORGE_PRELOAD", "0")
 
 from server import (  # noqa: E402
+    BatchRequest,
     ChatCompletionRequest,
     CompletionRequest,
     TrainRequest,
+    batch_generate,
     chat_completions,
     completions,
     health,
@@ -45,6 +47,9 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
         if op == "complete":
             req = CompletionRequest(**{k: v for k, v in inp.items() if k != "op"})
             return completions(req)
+        if op == "batch":
+            req = BatchRequest(**{k: v for k, v in inp.items() if k != "op"})
+            return batch_generate(req)
         return {"error": f"unknown op: {op!r}"}
     except HTTPException as exc:
         return {"error": str(exc.detail)}

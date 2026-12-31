@@ -180,3 +180,33 @@ func TestRunPodForgeConfigAndHybridInferenceURL(t *testing.T) {
 		t.Fatalf("unexpected runpod forge config: %+v", cfg.Forge)
 	}
 }
+
+func TestLibraryConfigValidation(t *testing.T) {
+	raw := []byte(`{
+		"library": {
+			"enabled": true,
+			"sources": ["gutenberg", "wikipedia", "rfc"],
+			"max_books": 50,
+			"max_book_bytes": 1048576,
+			"rate_limit_per_min": 5,
+			"timeout_sec": 20
+		}
+	}`)
+	cfg, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse valid library config failed: %v", err)
+	}
+	if !cfg.Library.Enabled || cfg.Library.MaxBooks != 50 || len(cfg.Library.Sources) != 3 {
+		t.Fatalf("unexpected library config: %+v", cfg.Library)
+	}
+
+	badSource := []byte(`{"library": {"enabled": true, "sources": ["arbitrary-web"]}}`)
+	if _, err := Parse(badSource); err == nil {
+		t.Fatal("expected error for invalid library source")
+	}
+
+	badBound := []byte(`{"library": {"enabled": true, "max_books": -1}}`)
+	if _, err := Parse(badBound); err == nil {
+		t.Fatal("expected error for negative library bound")
+	}
+}

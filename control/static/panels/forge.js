@@ -8,6 +8,7 @@ export default {
     const statusSlot = el("div", { class: "row" });
     const ckptSlot = el("div", {});
     const jobsSlot = el("div", {});
+    const evalsSlot = el("div", {});
 
     const ckptSel = el("select", {});
     const modeSel = el("select", {},
@@ -19,6 +20,20 @@ export default {
     const sandboxStatus = el("span", { class: "status-msg" });
     let chatHistory = [];
     const openPlots = new Set();
+    const openEvals = new Set();
+
+    const cmpCkptA = el("select", {});
+    const cmpCkptB = el("select", {});
+    const cmpModeSel = el("select", {},
+      el("option", { value: "chat" }, "Chat"),
+      el("option", { value: "complete" }, "Complete")
+    );
+    const cmpPromptInput = el("textarea", { rows: 2, placeholder: "Run the same prompt against two checkpoints side-by-side..." });
+    const cmpStatus = el("span", { class: "status-msg" });
+    const cmpOutA = el("div", { style: "padding:8px;background:var(--bg);border:1px solid var(--border);border-radius:6px;white-space:pre-wrap;min-height:48px" });
+    const cmpOutB = el("div", { style: "padding:8px;background:var(--bg);border:1px solid var(--border);border-radius:6px;white-space:pre-wrap;min-height:48px" });
+    const cmpLabelA = el("strong", { class: "mono" }, "Checkpoint A");
+    const cmpLabelB = el("strong", { class: "mono" }, "Checkpoint B");
 
     async function refreshState() {
       const st = await api.state();
@@ -70,12 +85,53 @@ export default {
       }
     }
 
+    async function runCompare() {
+      const text = cmpPromptInput.value.trim();
+      if (!text) return;
+      const a = cmpCkptA.value || "base";
+      const b = cmpCkptB.value || "active";
+      cmpStatus.className = "status-msg";
+      cmpStatus.textContent = "Comparing...";
+      cmpLabelA.textContent = a;
+      cmpLabelB.textContent = b;
+      const invoke = (ckpt) =>
+        cmpModeSel.value === "complete"
+          ? api.forgeComplete({ checkpoint: ckpt, prompt: text, max_tokens: 180 }).then((r) => ({ ckpt: r.checkpoint, text: r.text }))
+          : api.forgeChat({ checkpoint: ckpt, messages: [{ role: "user", content: text }], max_tokens: 200 }).then((r) => ({ ckpt: r.checkpoint, text: r.content }));
+      try {
+        const [resA, resB] = await Promise.all([invoke(a), invoke(b)]);
+        cmpLabelA.textContent = resA.ckpt || a;
+        cmpLabelB.textContent = resB.ckpt || b;
+        cmpOutA.textContent = resA.text || "(empty)";
+        cmpOutB.textContent = resB.text || "(empty)";
+        cmpStatus.textContent = "";
+      } catch (err) {
+        cmpStatus.className = "status-msg err";
+        cmpStatus.textContent = err.message;
+      }
+    }
+
+    function fillCkptSelect(sel, ckpts, active, fallbackVal) {
+      const prev = sel.value;
+      const opts = [el("option", { value: "active" }, `active (${active || "base"})`)];
+      for (const c of ckpts) {
+        opts.push(el("option", { value: c.id }, c.id));
+      }
+      sel.replaceChildren(...opts);
+      if (prev && [...sel.options].some((o) => o.value === prev)) {
+        sel.value = prev;
+      } else if (fallbackVal && [...sel.options].some((o) => o.value === fallbackVal)) {
+        sel.value = fallbackVal;
+      }
+    }
+
     function render() {
       const w = store.get().world;
       if (!w) return;
-      const fg = w.forge || { enabled: false, checkpoints: [], jobs: [] };
+      const fg = w.forge || { enabled: false, checkpoints: [], jobs: [], evals: [] };
       const ckpts = fg.checkpoints || [];
       const jobs = fg.jobs || [];
+      const evals = fg.evals || [];
 
       statusSlot.replaceChildren(
         el("span", { class: "badge " + (fg.enabled ? "ok" : "warn") }, fg.enabled ? "ENABLED" : "DISABLED"),
@@ -88,16 +144,10 @@ export default {
         fg.worker_info ? el("span", { class: "muted mono" }, fg.worker_info) : ""
       );
 
-      // Update sandbox checkpoint selector without losing choice.
-      const prevCkpt = ckptSel.value;
-      const opts = [el("option", { value: "active" }, `active (${fg.active_checkpoint || "base"})`)];
-      for (const c of ckpts) {
-        opts.push(el("option", { value: c.id }, c.id));
-      }
-      ckptSel.replaceChildren(...opts);
-      if (prevCkpt && [...ckptSel.options].some((o) => o.value === prevCkpt)) {
-        ckptSel.value = prevCkpt;
-      }
+      // Update sandbox & compare checkpoint selectors without losing choice.
+      fillCkptSelect(ckptSel, ckpts, fg.active_checkpoint, "active");
+      fillCkptSelect(cmpCkptA, ckpts, fg.active_checkpoint, "base");
+      fillCkptSelect(cmpCkptB, ckpts, fg.active_checkpoint, "active");
 
       if (ckpts.length === 0) {
         ckptSlot.replaceChildren(el("div", { class: "muted" }, "Forge disabled or no checkpoints yet."));
@@ -108,6 +158,9 @@ export default {
           if (c.plot_url && openPlots.has(c.id)) {
             plotSlot.appendChild(el("img", { src: c.plot_url, alt: `${c.id} loss curve`, style: "max-width:480px;width:100%;border-radius:6px;border:1px solid var(--border)" }));
           }
+          const evalBadge = c.latest_eval_score != null
+            ? el("span", { class: "badge ok mono" }, `eval ${Math.round(Number(c.latest_eval_score) * 100)}%${c.latest_eval_suite ? ` (${c.latest_eval_suite})` : ""}`)
+            : "";
           return el("div", { style: "padding:8px 0;border-bottom:1px solid var(--border)" },
             el("div", { class: "row" },
               el("strong", { class: "mono" }, c.id),
@@ -116,6 +169,8 @@ export default {
               c.dataset_file ? el("span", { class: "muted mono" }, c.dataset_file) : "",
               c.examples ? el("span", { class: "muted" }, `${c.examples} ex`) : "",
               c.final_loss ? el("span", { class: "badge mono" }, `loss ${Number(c.final_loss).toFixed(3)}`) : "",
+              c.eval_loss ? el("span", { class: "badge warn mono" }, `eval loss ${Number(c.eval_loss).toFixed(3)}`) : "",
+              evalBadge,
               el("span", { class: "muted" }, c.created_by || ""),
               el("span", { class: "spacer" }),
               c.plot_url
@@ -149,6 +204,58 @@ export default {
         ckptSlot.replaceChildren(...blocks);
       }
 
+      if (evals.length === 0) {
+        evalsSlot.replaceChildren(el("div", { class: "muted" }, "No eval runs recorded yet."));
+      } else {
+        const evalBlocks = evals.slice().reverse().map((ev) => {
+          const hasResults = Array.isArray(ev.results) && ev.results.length > 0;
+          const scoreText = ev.graded > 0
+            ? `${Math.round(Number(ev.score || 0) * 100)}% (${ev.passed}/${ev.graded})`
+            : `${ev.total} cases`;
+          const details = el("div", { class: openEvals.has(ev.id) ? "" : "hidden", style: "margin-top:6px;padding:6px;background:var(--bg);border:1px solid var(--border);border-radius:6px" });
+          if (hasResults && openEvals.has(ev.id)) {
+            details.replaceChildren(
+              ...ev.results.map((r) =>
+                el("div", { style: "padding:4px 0;border-bottom:1px solid var(--border)" },
+                  el("div", { class: "row" },
+                    el("strong", { class: "mono" }, r.id || "case"),
+                    r.name ? el("span", { class: "muted" }, r.name) : "",
+                    r.passed === true ? el("span", { class: "badge ok" }, "PASS")
+                      : r.passed === false ? el("span", { class: "badge err" }, "FAIL")
+                      : el("span", { class: "badge" }, "UNGRADED"),
+                    r.reason ? el("span", { class: "status-msg err" }, r.reason) : ""
+                  ),
+                  el("div", { style: "white-space:pre-wrap;margin-top:2px" }, r.output || "")
+                )
+              )
+            );
+          }
+          return el("div", { style: "padding:8px 0;border-bottom:1px solid var(--border)" },
+            el("div", { class: "row" },
+              el("strong", { class: "mono" }, ev.id),
+              el("span", { class: "badge mono" }, ev.checkpoint_id),
+              el("span", { class: "muted" }, ev.suite || ""),
+              el("span", { class: "badge " + (ev.graded > 0 && ev.score >= 0.7 ? "ok" : ev.graded > 0 ? "warn" : "") }, scoreText),
+              el("span", { class: "muted" }, ev.requested_by || ""),
+              el("span", { class: "muted mono" }, ev.created_at ? fmtTime(ev.created_at) : ""),
+              el("span", { class: "spacer" }),
+              hasResults
+                ? el("button", {
+                    onclick: () => {
+                      if (openEvals.has(ev.id)) openEvals.delete(ev.id);
+                      else openEvals.add(ev.id);
+                      render();
+                    },
+                  }, openEvals.has(ev.id) ? "Hide Cases" : "Cases")
+                : ""
+            ),
+            ev.notes ? el("div", { class: "muted", style: "margin-top:2px" }, ev.notes) : "",
+            details
+          );
+        });
+        evalsSlot.replaceChildren(...evalBlocks);
+      }
+
       if (jobs.length === 0) {
         jobsSlot.replaceChildren(el("div", { class: "muted" }, "No training jobs submitted yet."));
       } else {
@@ -173,7 +280,7 @@ export default {
                 el("td", {}, j.requested_by || ""),
                 el("td", { class: "mono muted" }, `ep=${j.epochs} lr=${j.learning_rate} r=${j.lora_r}`),
                 el("td", { class: "mono" }, j.cost_usd ? fmtUSD(j.cost_usd) : ""),
-                el("td", { class: "mono" }, j.final_loss ? Number(j.final_loss).toFixed(3) : ""),
+                el("td", { class: "mono" }, j.final_loss ? `${Number(j.final_loss).toFixed(3)}${j.eval_loss ? ` / ${Number(j.eval_loss).toFixed(3)}` : ""}` : ""),
                 el("td", { class: "muted mono" }, j.created_at ? fmtTime(j.created_at) : ""),
                 el("td", { class: "status-msg err" }, j.error || "")
               )
@@ -210,6 +317,30 @@ export default {
           el("button", { class: "primary", onclick: sendSandbox }, "Send"),
           sandboxStatus
         )
+      ),
+      el("div", { class: "card" },
+        el("h3", {}, "Compare A vs B"),
+        el("div", { class: "row", style: "margin-bottom:8px" },
+          el("span", { class: "muted" }, "A:"),
+          cmpCkptA,
+          el("span", { class: "muted" }, "B:"),
+          cmpCkptB,
+          el("span", { class: "muted" }, "Mode:"),
+          cmpModeSel
+        ),
+        cmpPromptInput,
+        el("div", { class: "row", style: "margin:6px 0" },
+          el("button", { class: "primary", onclick: runCompare }, "Compare"),
+          cmpStatus
+        ),
+        el("div", { style: "display:grid;grid-template-columns:1fr 1fr;gap:8px" },
+          el("div", {}, cmpLabelA, cmpOutA),
+          el("div", {}, cmpLabelB, cmpOutB)
+        )
+      ),
+      el("div", { class: "card" },
+        el("h3", {}, "Eval Runs"),
+        evalsSlot
       ),
       el("div", { class: "card" },
         el("h3", {}, "Training Jobs"),

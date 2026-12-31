@@ -250,6 +250,12 @@ func (w *RunPodWorker) Train(ctx context.Context, req TrainRequest) (TrainResult
 	if req.MaxSeqLen > 0 {
 		input["max_seq_len"] = req.MaxSeqLen
 	}
+	if len(req.ValExamples) > 0 {
+		input["val_examples"] = req.ValExamples
+	}
+	if req.MaskPrompt != nil {
+		input["mask_prompt"] = *req.MaskPrompt
+	}
 	out, err := w.runAsync(ctx, input, w.trainTimeout)
 	if err != nil {
 		return TrainResult{}, err
@@ -361,6 +367,35 @@ func (w *RunPodWorker) Complete(ctx context.Context, checkpoint, prompt string, 
 	}, nil
 }
 
+func (w *RunPodWorker) Batch(ctx context.Context, checkpoint string, items []BatchItem) ([]BatchResultItem, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	input := map[string]any{
+		"op":    "batch",
+		"model": checkpoint,
+		"items": items,
+	}
+	out, err := w.runAsync(ctx, input, w.trainTimeout)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Error   string            `json:"error"`
+		Results []BatchResultItem `json:"results"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return nil, fmt.Errorf("decode runpod batch output: %w", err)
+	}
+	if resp.Error != "" {
+		return nil, fmt.Errorf("runpod batch error: %s", resp.Error)
+	}
+	if len(resp.Results) != len(items) {
+		return nil, fmt.Errorf("runpod batch returned %d results for %d items", len(resp.Results), len(items))
+	}
+	return resp.Results, nil
+}
+
 // HybridWorker pairs a remote training Worker (e.g. RunPod Serverless) with a
 // separate inference Worker (e.g. local llama-server on CPU/iGPU).
 type HybridWorker struct {
@@ -428,4 +463,8 @@ func (h *HybridWorker) Chat(ctx context.Context, checkpoint string, messages []c
 
 func (h *HybridWorker) Complete(ctx context.Context, checkpoint, prompt string, temp *float64, maxTokens int) (core.ForgeCompleteResponse, error) {
 	return h.inferer.Complete(ctx, checkpoint, prompt, temp, maxTokens)
+}
+
+func (h *HybridWorker) Batch(ctx context.Context, checkpoint string, items []BatchItem) ([]BatchResultItem, error) {
+	return h.inferer.Batch(ctx, checkpoint, items)
 }

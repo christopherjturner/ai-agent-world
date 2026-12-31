@@ -26,8 +26,9 @@ import (
 )
 
 var (
-	safeNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
-	safeSegRe  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	safeNameRe        = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
+	safeSegRe         = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	safeLibraryFileRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,95}\.txt$`)
 )
 
 const (
@@ -127,10 +128,12 @@ type hubEvent struct {
 }
 
 type hubServer struct {
-	dataDir   string
-	gitDir    string
-	filesDir  string
-	forgeSock string
+	dataDir     string
+	gitDir      string
+	filesDir    string
+	libraryDir  string
+	forgeSock   string
+	librarySock string
 
 	mu            sync.Mutex
 	nextTicketID  int64
@@ -159,6 +162,10 @@ func newHubServer(dataDir string) (*hubServer, error) {
 	if err := os.MkdirAll(filesDir, 0o755); err != nil {
 		return nil, fmt.Errorf("mkdir files dir: %w", err)
 	}
+	libraryDir := filepath.Join(dataDir, "library")
+	if err := os.MkdirAll(libraryDir, 0o755); err != nil {
+		return nil, fmt.Errorf("mkdir library dir: %w", err)
+	}
 	evPath := filepath.Join(dataDir, "hub_events.jsonl")
 	ef, err := os.OpenFile(evPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -168,7 +175,9 @@ func newHubServer(dataDir string) (*hubServer, error) {
 		dataDir:       dataDir,
 		gitDir:        gitDir,
 		filesDir:      filesDir,
+		libraryDir:    libraryDir,
 		forgeSock:     "/tmp/forge.sock",
+		librarySock:   "/tmp/library.sock",
 		nextTicketID:  1,
 		nextCommentID: 1,
 		services:      make(map[string]hubService),
@@ -315,6 +324,8 @@ func (s *hubServer) handler() http.Handler {
 	mux.HandleFunc("GET /api/state", s.handleGetState)
 	mux.HandleFunc("GET /api/org", s.handleGetOrg)
 	mux.HandleFunc("/api/forge/", s.handleForgeProxy)
+	mux.HandleFunc("/api/library/", s.handleLibraryProxy)
+	mux.HandleFunc("GET /library/{file}", s.handleGetLibraryFile)
 	mux.HandleFunc("GET /api/services", s.handleListServices)
 	mux.HandleFunc("POST /api/services", s.handleRegisterService)
 	mux.HandleFunc("DELETE /api/services/{name}", s.handleDeleteService)
@@ -378,15 +389,27 @@ Org Chart (read-only mirror synced from harness):
   GET    /api/org
 
 Model Forge (fine-tuning lab, when enabled):
-  GET    /api/forge/status
+  GET    /api/forge/status       (optional ?refresh=1 to re-probe worker health)
   GET    /api/forge/checkpoints
   GET    /api/forge/jobs
   GET    /api/forge/jobs/{id}
+  GET    /api/forge/evals        (optional ?checkpoint=<id>)
+  GET    /api/forge/evals/{id}
   GET    /api/forge/plots/{name}
-  POST   /api/forge/train        {"dataset_file":"datasets/v1.jsonl","parent":"base","name":"v1","epochs":3,"lr":0.0002,"lora_r":16,"notes":""}
+  POST   /api/forge/train        {"dataset_file":"datasets/v1.jsonl","val_dataset_file":"","val_split":0.15,"mask_prompt":true,"parent":"base","name":"v1","epochs":3,"learning_rate":0.0002,"lora_r":16,"notes":""}
   POST   /api/forge/promote      {"checkpoint":"v1","reason":""}
   POST   /api/forge/chat         {"checkpoint":"active","messages":[{"role":"user","content":"hi"}],"temperature":0.7,"max_tokens":256}
   POST   /api/forge/complete     {"checkpoint":"base","prompt":"Once upon a time","max_tokens":128}
+  POST   /api/forge/eval         {"checkpoint":"v1","suite":"smoke","suite_file":"evals/smoke.jsonl","cases":[...],"temperature":0.2,"max_tokens":128}
+  POST   /api/forge/evals        {"checkpoint":"v1","suite":"manual","passed":8,"graded":10,"total":10,"notes":""}
+
+Book & Text Library (plain-text fetch from allowlisted sources, when enabled):
+  GET    /api/library/status
+  GET    /api/library/search     ?source=gutenberg|wikipedia&q=<query>&lang=en&limit=10
+  POST   /api/library/fetch      {"source":"gutenberg","id":"1342"} OR {"source":"wikipedia","title":"Go (programming language)"} OR {"source":"rfc","id":"9110"}
+  GET    /api/library/books      (optional ?source=gutenberg|wikipedia|rfc)
+  GET    /api/library/books/{id}
+  GET    /library/{file}         (plain-text book/document served from cache)
 
 Attribution:
   Hub automatically attributes writes to your agent name based on container IP
@@ -1311,13 +1334,39 @@ func (s *hubServer) lookupPeerByIP(ip string) string {
 }
 
 func (s *hubServer) handleForgeProxy(w http.ResponseWriter, r *http.Request) {
-	sock := strings.TrimSpace(s.forgeSock)
+	s.proxyUnixSocket(w, r, s.forgeSock, "forge", "forge", 300*time.Second)
+}
+
+func (s *hubServer) handleLibraryProxy(w http.ResponseWriter, r *http.Request) {
+	s.proxyUnixSocket(w, r, s.librarySock, "library", "library", 60*time.Second)
+}
+
+func (s *hubServer) handleGetLibraryFile(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.PathValue("file"))
+	if !safeLibraryFileRe.MatchString(name) || strings.Contains(name, "..") {
+		writeErr(w, http.StatusBadRequest, "invalid library filename")
+		return
+	}
+	diskPath := filepath.Join(s.libraryDir, name)
+	data, err := os.ReadFile(diskPath)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "library file not found")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *hubServer) proxyUnixSocket(w http.ResponseWriter, r *http.Request, sockPath, serviceLabel, hostHeader string, timeout time.Duration) {
+	sock := strings.TrimSpace(sockPath)
 	if sock == "" {
-		writeErr(w, http.StatusServiceUnavailable, "forge is not enabled")
+		writeErr(w, http.StatusServiceUnavailable, serviceLabel+" is not enabled")
 		return
 	}
 	if _, err := os.Stat(sock); err != nil {
-		writeErr(w, http.StatusServiceUnavailable, "forge is not enabled")
+		writeErr(w, http.StatusServiceUnavailable, serviceLabel+" is not enabled")
 		return
 	}
 	host := r.RemoteAddr
@@ -1334,7 +1383,7 @@ func (s *hubServer) handleForgeProxy(w http.ResponseWriter, r *http.Request) {
 		actorID = strings.TrimSpace(r.Header.Get("X-Agent-ID"))
 	}
 
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, "http://forge"+r.URL.RequestURI(), r.Body)
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, "http://"+hostHeader+r.URL.RequestURI(), r.Body)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1353,7 +1402,7 @@ func (s *hubServer) handleForgeProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	client := &http.Client{
-		Timeout: 120 * time.Second,
+		Timeout: timeout,
 		Transport: &http.Transport{
 			DisableKeepAlives: true,
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -1364,7 +1413,7 @@ func (s *hubServer) handleForgeProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		writeErr(w, http.StatusServiceUnavailable, "forge bridge unavailable: "+err.Error())
+		writeErr(w, http.StatusServiceUnavailable, serviceLabel+" bridge unavailable: "+err.Error())
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -1502,6 +1551,7 @@ func run() error {
 	listen := flag.String("listen", ":80", "listen address")
 	dataDir := flag.String("data", "/data", "persistent hub data directory")
 	forgeSock := flag.String("forge-sock", "/tmp/forge.sock", "unix socket path for host Forge bridge")
+	librarySock := flag.String("library-sock", "/tmp/library.sock", "unix socket path for host Library bridge")
 	dialAddr := flag.String("dial", "", "connect stdin/stdout to host:port inside the internal network and exit")
 	flag.Parse()
 
@@ -1514,6 +1564,7 @@ func run() error {
 		return err
 	}
 	hs.forgeSock = strings.TrimSpace(*forgeSock)
+	hs.librarySock = strings.TrimSpace(*librarySock)
 	defer hs.close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

@@ -36,6 +36,7 @@ type Config struct {
 	ChronicleEveryCycles     int           `json:"chronicle_every_cycles"`
 	Runtime                  RuntimeConfig `json:"runtime"`
 	Hub                      HubConfig     `json:"hub"`
+	Library                  LibraryConfig `json:"library,omitempty"`
 	Org                      OrgConfig     `json:"org,omitempty"`
 	Forge                    ForgeConfig   `json:"forge,omitempty"`
 	Async                    AsyncConfig   `json:"async"`
@@ -58,6 +59,16 @@ type RuntimeConfig struct {
 type HubConfig struct {
 	Enabled  bool   `json:"enabled"`
 	Hostname string `json:"hostname"`
+}
+
+// LibraryConfig configures the host-bridged Hub text/book Library API.
+type LibraryConfig struct {
+	Enabled         bool     `json:"enabled"`
+	Sources         []string `json:"sources,omitempty"`
+	MaxBooks        int      `json:"max_books,omitempty"`
+	MaxBookBytes    int64    `json:"max_book_bytes,omitempty"`
+	RateLimitPerMin int      `json:"rate_limit_per_min,omitempty"`
+	TimeoutSec      int      `json:"timeout_sec,omitempty"`
 }
 
 // OrgConfig configures the simulated company org chart and treasury.
@@ -160,6 +171,14 @@ func DefaultConfig() Config {
 		Hub: HubConfig{
 			Enabled:  true,
 			Hostname: "hub",
+		},
+		Library: LibraryConfig{
+			Enabled:         false,
+			Sources:         []string{"gutenberg", "wikipedia", "rfc"},
+			MaxBooks:        100,
+			MaxBookBytes:    10 << 20,
+			RateLimitPerMin: 10,
+			TimeoutSec:      30,
 		},
 		Forge: ForgeConfig{
 			BaseModel:         "Qwen/Qwen2.5-1.5B",
@@ -285,6 +304,16 @@ func (c Config) Validate() error {
 	}
 	if c.Async.MaxChatWakesPerMin < 0 {
 		return fmt.Errorf("async.max_chat_wakes_per_min must be >= 0")
+	}
+	if c.Library.MaxBooks < 0 || c.Library.MaxBookBytes < 0 || c.Library.RateLimitPerMin < 0 || c.Library.TimeoutSec < 0 {
+		return fmt.Errorf("library bounds must be >= 0")
+	}
+	for _, rawSrc := range c.Library.Sources {
+		switch strings.ToLower(strings.TrimSpace(rawSrc)) {
+		case "gutenberg", "wikipedia", "rfc":
+		default:
+			return fmt.Errorf("library.sources entry %q must be one of gutenberg, wikipedia, rfc", rawSrc)
+		}
 	}
 	if math.IsNaN(c.Org.TreasuryUSD) || math.IsInf(c.Org.TreasuryUSD, 0) || c.Org.TreasuryUSD < 0 {
 		return fmt.Errorf("org.treasury_usd must be a finite non-negative number")

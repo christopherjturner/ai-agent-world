@@ -32,9 +32,10 @@ Shared Hub service (%s):
 - Fileshare / Bucket: GET %s/api/files, PUT %s/api/files/<path>, POST %s/api/files, GET %s/files/<path>, DELETE %s/api/files/<path> (text, Markdown, JSON/JSONL, images/SVG; supports ETag/If-Match)
 - Tickets: GET/POST %s/api/tickets, PATCH %s/api/tickets/<id>, POST %s/api/tickets/<id>/comments (statuses: open|in_progress|blocked|done|wontfix; priorities: low|medium|high)
 - Org chart (read-only mirror): GET %s/api/org
-- Model Forge (fine-tuning lab, when enabled): GET %s/api/forge/{status,checkpoints,jobs,plots/<name>}, POST %s/api/forge/{train,promote,chat,complete}
+- Model Forge (fine-tuning lab, when enabled): GET %s/api/forge/{status,checkpoints,jobs,evals,plots/<name>}, POST %s/api/forge/{train,promote,chat,complete,eval,evals}
+- Book & Text Library (when enabled): GET %s/api/library/{status,search,books}, POST %s/api/library/fetch (Project Gutenberg, Wikipedia, RFCs as plain text served at %s/library/<id>.txt)
 - Attribution: Hub automatically records your agent name on service, repo, file, and ticket writes.
-- Curl %s/help anytime for full API docs.`, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL)
+- Curl %s/help anytime for full API docs.`, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL, hubURL)
 	}
 	fmt.Fprintf(&b, `
 Your environment:
@@ -132,8 +133,19 @@ func FormatStateBlock(tc agent.TurnContext) string {
 	}
 	if tc.Forge.Enabled {
 		fmt.Fprintf(&b, "[Forge — Model Training Lab]\n")
-		fmt.Fprintf(&b, "- Base model: %s | Active prod checkpoint: %s | Checkpoints: %d\n",
-			tc.Forge.BaseModel, tc.Forge.ActiveCheckpoint, len(tc.Forge.Checkpoints))
+		evalNote := ""
+		for _, c := range tc.Forge.Checkpoints {
+			if c.ID == tc.Forge.ActiveCheckpoint && c.LatestEvalScore != nil {
+				evalNote = fmt.Sprintf(" (eval: %.0f%%", *c.LatestEvalScore*100)
+				if c.LatestEvalSuite != "" {
+					evalNote += " " + c.LatestEvalSuite
+				}
+				evalNote += ")"
+				break
+			}
+		}
+		fmt.Fprintf(&b, "- Base model: %s | Active prod checkpoint: %s%s | Checkpoints: %d\n",
+			tc.Forge.BaseModel, tc.Forge.ActiveCheckpoint, evalNote, len(tc.Forge.Checkpoints))
 		fmt.Fprintf(&b, "- Train cost: $%.4f/run | Promote requires: %s+ (or Boss) | API: http://hub/api/forge/*\n",
 			tc.Forge.TrainCostUSD, tc.Forge.PromoteMinLevel)
 	}

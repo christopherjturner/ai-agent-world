@@ -362,4 +362,88 @@ func TestHubForgeProxyAttributionAndDisabled(t *testing.T) {
 	if rr.Code != http.StatusOK || gotID != "alice" || gotName != "Alice" {
 		t.Fatalf("unexpected forge proxy result: status=%d id=%q name=%q body=%s", rr.Code, gotID, gotName, rr.Body.String())
 	}
+
+	// Verify /help documents learning_rate (not lr), /api/forge/eval, and /api/library/.
+	req = httptest.NewRequest(http.MethodGet, "/help", nil)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	help := rr.Body.String()
+	if rr.Code != http.StatusOK || !strings.Contains(help, `"learning_rate"`) || !strings.Contains(help, "/api/forge/eval") || !strings.Contains(help, "/api/library/") {
+		t.Fatalf("expected /help to document learning_rate, /api/forge/eval, and /api/library/, got:\n%s", help)
+	}
+}
+
+func TestHubLibraryProxyAndFileServing(t *testing.T) {
+	dir := t.TempDir()
+	peersJSON := `{"10.89.1.77":{"id":"data","name":"Data","hostname":"data","slot":"data"}}`
+	if err := os.WriteFile(filepath.Join(dir, "peers.json"), []byte(peersJSON), 0o644); err != nil {
+		t.Fatalf("write peers.json: %v", err)
+	}
+	hs, err := newHubServer(dir)
+	if err != nil {
+		t.Fatalf("newHubServer: %v", err)
+	}
+	defer hs.close()
+	hs.librarySock = filepath.Join(dir, "missing.sock")
+	h := hs.handler()
+
+	// Missing socket returns 503.
+	req := httptest.NewRequest(http.MethodGet, "/api/library/status", nil)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when library socket absent, got %d", rr.Code)
+	}
+
+	// Unix socket proxy forwards agent identity.
+	sock := filepath.Join(dir, "library.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	var gotID, gotName string
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotID = r.Header.Get("X-Agent-ID")
+		gotName = r.Header.Get("X-Agent-Name")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	hs.librarySock = sock
+	req = httptest.NewRequest(http.MethodGet, "/api/library/status", nil)
+	req.RemoteAddr = "10.89.1.77:5555"
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || gotID != "data" || gotName != "Data" {
+		t.Fatalf("unexpected library proxy result: status=%d id=%q name=%q body=%s", rr.Code, gotID, gotName, rr.Body.String())
+	}
+
+	// Direct plain-text serving under /library/{file}.
+	if err := os.WriteFile(filepath.Join(hs.libraryDir, "rfc-9110.txt"), []byte("HTTP Semantics\n"), 0o644); err != nil {
+		t.Fatalf("write library file: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/library/rfc-9110.txt", nil)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || rr.Body.String() != "HTTP Semantics\n" || !strings.HasPrefix(rr.Header().Get("Content-Type"), "text/plain") {
+		t.Fatalf("unexpected /library/rfc-9110.txt response: code=%d ct=%q body=%q", rr.Code, rr.Header().Get("Content-Type"), rr.Body.String())
+	}
+
+	// Reject invalid filenames & missing files.
+	for _, bad := range []string{"/library/..secret.txt", "/library/bad.html"} {
+		req = httptest.NewRequest(http.MethodGet, bad, nil)
+		rr = httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d", bad, rr.Code)
+		}
+	}
+	req = httptest.NewRequest(http.MethodGet, "/library/missing-1.txt", nil)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing file, got %d", rr.Code)
+	}
 }

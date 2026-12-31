@@ -27,19 +27,40 @@ type TrainRequest struct {
 	CheckpointID string            `json:"checkpoint_id"`
 	Parent       string            `json:"parent"`
 	Examples     []TrainingExample `json:"examples"`
+	ValExamples  []TrainingExample `json:"val_examples,omitempty"`
 	Epochs       int               `json:"epochs"`
 	LearningRate float64           `json:"learning_rate"`
 	LoraR        int               `json:"lora_r"`
 	MaxSeqLen    int               `json:"max_seq_len,omitempty"`
+	MaskPrompt   *bool             `json:"mask_prompt,omitempty"`
 }
 
 // TrainResult is returned by a Worker after completing fine-tuning.
 type TrainResult struct {
-	CheckpointID string    `json:"checkpoint_id"`
-	FinalLoss    float64   `json:"final_loss"`
-	LossHistory  []float64 `json:"loss_history"`
-	DurationSec  float64   `json:"duration_sec"`
-	GGUFBase64   string    `json:"gguf_base64,omitempty"`
+	CheckpointID    string    `json:"checkpoint_id"`
+	FinalLoss       float64   `json:"final_loss"`
+	LossHistory     []float64 `json:"loss_history"`
+	EvalLoss        float64   `json:"eval_loss,omitempty"`
+	EvalLossHistory []float64 `json:"eval_loss_history,omitempty"`
+	DurationSec     float64   `json:"duration_sec"`
+	GGUFBase64      string    `json:"gguf_base64,omitempty"`
+}
+
+// BatchItem describes one chat or completion item in a batch inference request.
+type BatchItem struct {
+	Mode        string                  `json:"mode"`
+	Messages    []core.ForgeChatMessage `json:"messages,omitempty"`
+	Prompt      string                  `json:"prompt,omitempty"`
+	Temperature *float64                `json:"temperature,omitempty"`
+	MaxTokens   int                     `json:"max_tokens,omitempty"`
+}
+
+// BatchResultItem is one generated output returned by Worker.Batch.
+type BatchResultItem struct {
+	Output           string `json:"output"`
+	PromptTokens     int64  `json:"prompt_tokens,omitempty"`
+	CompletionTokens int64  `json:"completion_tokens,omitempty"`
+	FinishReason     string `json:"finish_reason,omitempty"`
 }
 
 // Worker abstracts the RunPod/Colab FastAPI training & inference server.
@@ -48,6 +69,18 @@ type Worker interface {
 	Train(ctx context.Context, req TrainRequest) (TrainResult, error)
 	Chat(ctx context.Context, checkpoint string, messages []core.ForgeChatMessage, temp *float64, maxTokens int) (core.ForgeChatResponse, error)
 	Complete(ctx context.Context, checkpoint, prompt string, temp *float64, maxTokens int) (core.ForgeCompleteResponse, error)
+	Batch(ctx context.Context, checkpoint string, items []BatchItem) ([]BatchResultItem, error)
+}
+
+type httpStatusError struct {
+	status  int
+	method  string
+	path    string
+	message string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("forge worker %s %s returned %d: %s", e.method, e.path, e.status, e.message)
 }
 
 // RemoteWorker calls the standalone forge-worker FastAPI service over HTTP.
@@ -102,7 +135,12 @@ func (w *RemoteWorker) doJSON(ctx context.Context, method, path string, reqBody,
 		if len(msg) > 400 {
 			msg = msg[:400]
 		}
-		return fmt.Errorf("forge worker %s %s returned %d: %s", method, path, resp.StatusCode, msg)
+		return &httpStatusError{
+			status:  resp.StatusCode,
+			method:  method,
+			path:    path,
+			message: msg,
+		}
 	}
 	if out != nil && len(respBody) > 0 {
 		if err := json.Unmarshal(respBody, out); err != nil {
@@ -222,6 +260,60 @@ func (w *RemoteWorker) Complete(ctx context.Context, checkpoint, prompt string, 
 	}, nil
 }
 
+func (w *RemoteWorker) Batch(ctx context.Context, checkpoint string, items []BatchItem) ([]BatchResultItem, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	payload := map[string]any{
+		"model": checkpoint,
+		"items": items,
+	}
+	var resp struct {
+		Results []BatchResultItem `json:"results"`
+	}
+	err := w.doJSON(ctx, http.MethodPost, "/v1/batch", payload, &resp)
+	if err == nil {
+		if len(resp.Results) != len(items) {
+			return nil, fmt.Errorf("forge worker /v1/batch returned %d results for %d items", len(resp.Results), len(items))
+		}
+		return resp.Results, nil
+	}
+	if se, ok := err.(*httpStatusError); !ok || se.status != http.StatusNotFound {
+		return nil, err
+	}
+	return runSequentialBatch(ctx, w, checkpoint, items)
+}
+
+func runSequentialBatch(ctx context.Context, w Worker, checkpoint string, items []BatchItem) ([]BatchResultItem, error) {
+	out := make([]BatchResultItem, 0, len(items))
+	for _, it := range items {
+		if strings.EqualFold(it.Mode, "complete") {
+			res, err := w.Complete(ctx, checkpoint, it.Prompt, it.Temperature, it.MaxTokens)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, BatchResultItem{
+				Output:           res.Text,
+				PromptTokens:     res.PromptTokens,
+				CompletionTokens: res.CompletionTokens,
+				FinishReason:     res.FinishReason,
+			})
+		} else {
+			res, err := w.Chat(ctx, checkpoint, it.Messages, it.Temperature, it.MaxTokens)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, BatchResultItem{
+				Output:           res.Content,
+				PromptTokens:     res.PromptTokens,
+				CompletionTokens: res.CompletionTokens,
+				FinishReason:     res.FinishReason,
+			})
+		}
+	}
+	return out, nil
+}
+
 // MockWorker is an in-memory Worker for local development and tests without a GPU.
 type MockWorker struct {
 	BaseModel string
@@ -274,11 +366,25 @@ func (m *MockWorker) Train(_ context.Context, req TrainRequest) (TrainResult, er
 		}
 	}
 	m.samplesByID[req.CheckpointID] = snippet
+	var evalHist []float64
+	var evalLoss float64
+	if len(req.ValExamples) > 0 {
+		ep := max(1, req.Epochs)
+		evalHist = make([]float64, ep)
+		for i := range ep {
+			frac := float64(i+1) / float64(ep)
+			el := (startLoss*math.Exp(-1.35*frac) + 0.25)
+			evalHist[i] = math.Round(el*1000) / 1000
+		}
+		evalLoss = evalHist[len(evalHist)-1]
+	}
 	return TrainResult{
-		CheckpointID: req.CheckpointID,
-		FinalLoss:    history[len(history)-1],
-		LossHistory:  history,
-		DurationSec:  time.Since(start).Seconds(),
+		CheckpointID:    req.CheckpointID,
+		FinalLoss:       history[len(history)-1],
+		LossHistory:     history,
+		EvalLoss:        evalLoss,
+		EvalLossHistory: evalHist,
+		DurationSec:     time.Since(start).Seconds(),
 	}, nil
 }
 
@@ -323,6 +429,10 @@ func (m *MockWorker) Complete(_ context.Context, checkpoint, prompt string, _ *f
 		CompletionTokens: int64(len(text)/4 + 4),
 		FinishReason:     "stop",
 	}, nil
+}
+
+func (m *MockWorker) Batch(ctx context.Context, checkpoint string, items []BatchItem) ([]BatchResultItem, error) {
+	return runSequentialBatch(ctx, m, checkpoint, items)
 }
 
 func truncateStr(s string, maxLen int) string {

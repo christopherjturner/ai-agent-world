@@ -70,11 +70,13 @@ func (h *Harness) initForge(saved *core.ForgeState) error {
 		hubFilesDir = filepath.Join(h.hubDir, "files")
 	}
 
+	periodicHealth := provider != "runpod" || strings.TrimSpace(fcfg.InferenceURL) != ""
 	svc, err := forge.NewService(forge.Options{
 		Config:         fcfg,
 		DataDir:        h.cfg.ForgeDataDir(),
 		HubFilesDir:    hubFilesDir,
 		Worker:         worker,
+		PeriodicHealth: periodicHealth,
 		ChargeTreasury: h.ChargeTreasury,
 		RefundTreasury: h.RefundTreasury,
 		CanPromote: func(actorID core.AgentID) (bool, string) {
@@ -89,6 +91,37 @@ func (h *Harness) initForge(saved *core.ForgeState) error {
 				Summary:   summary,
 				Data:      data,
 			})
+		},
+		OnJobDone: func(job core.ForgeJob, ckpt *core.ForgeCheckpoint) {
+			if ckpt == nil {
+				refund := ""
+				if job.CostUSD > 0 {
+					refund = fmt.Sprintf(" ($%.4f refunded to treasury)", job.CostUSD)
+				}
+				msg := fmt.Sprintf("Forge job %s FAILED (%s requested by %s): %s%s", job.ID, job.CheckpointID, job.RequestedBy, job.Error, refund)
+				_, _ = h.chat.SendAdminAnnounce("general", msg)
+				return
+			}
+			lossPart := fmt.Sprintf("train_loss=%.4f", ckpt.FinalLoss)
+			if len(ckpt.LossHistory) > 1 {
+				startL := ckpt.LossHistory[0]
+				minL := ckpt.LossHistory[0]
+				for _, v := range ckpt.LossHistory[1:] {
+					if v < minL {
+						minL = v
+					}
+				}
+				lossPart = fmt.Sprintf("train_loss %.4f → %.4f", startL, ckpt.FinalLoss)
+				if minL < ckpt.FinalLoss-1e-4 {
+					lossPart += fmt.Sprintf(" (min %.4f)", minL)
+				}
+			}
+			if ckpt.EvalLoss > 0 {
+				lossPart += fmt.Sprintf(", eval_loss=%.4f", ckpt.EvalLoss)
+			}
+			msg := fmt.Sprintf("Forge job %s completed: checkpoint %q ready (parent=%s, %d ex, %s, %.1fs, requested by %s).",
+				job.ID, ckpt.ID, ckpt.Parent, ckpt.Examples, lossPart, job.DurationSec, job.RequestedBy)
+			_, _ = h.chat.SendAdminAnnounce("general", msg)
 		},
 		OnPromoted: func(checkpointID, actorName, reason string) {
 			msg := fmt.Sprintf("Forge deployment: checkpoint %q is now active (promoted by %s).", checkpointID, actorName)

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 
@@ -51,6 +52,15 @@ func ValidDatasetPath(raw string) (string, bool) {
 // Supports chat {"messages":[...]}, prompt/completion {"prompt":"...","completion":"..."},
 // and raw text {"text":"..."}.
 func ParseJSONL(raw []byte, maxExamples int) ([]TrainingExample, error) {
+	return parseJSONLWithMin(raw, maxExamples, minDatasetExamples)
+}
+
+// ParseValJSONL validates and normalizes JSONL validation records (minimum 1 example).
+func ParseValJSONL(raw []byte, maxExamples int) ([]TrainingExample, error) {
+	return parseJSONLWithMin(raw, maxExamples, 1)
+}
+
+func parseJSONLWithMin(raw []byte, maxExamples, minExamples int) ([]TrainingExample, error) {
 	if len(raw) == 0 {
 		return nil, fmt.Errorf("dataset is empty")
 	}
@@ -84,10 +94,68 @@ func ParseJSONL(raw []byte, maxExamples int) ([]TrainingExample, error) {
 	if err := sc.Err(); err != nil {
 		return nil, fmt.Errorf("read dataset: %w", err)
 	}
-	if len(examples) < minDatasetExamples {
-		return nil, fmt.Errorf("dataset must contain at least %d examples (got %d)", minDatasetExamples, len(examples))
+	if len(examples) < minExamples {
+		return nil, fmt.Errorf("dataset must contain at least %d examples (got %d)", minExamples, len(examples))
 	}
 	return examples, nil
+}
+
+// SplitTrainVal deterministically splits examples into train and validation slices.
+// Returns (examples, nil) when valSplit <= 0 or len(examples) < 6.
+func SplitTrainVal(examples []TrainingExample, valSplit float64) (train, val []TrainingExample) {
+	if valSplit <= 0 || len(examples) < 6 {
+		return examples, nil
+	}
+	if valSplit > 0.5 {
+		valSplit = 0.5
+	}
+	valCount := max(1, int(math.Round(float64(len(examples))*valSplit)))
+	maxVal := len(examples) - minDatasetExamples
+	if maxVal < 1 {
+		return examples, nil
+	}
+	if valCount > maxVal {
+		valCount = maxVal
+	}
+
+	isVal := make([]bool, len(examples))
+	step := float64(len(examples)) / float64(valCount)
+	picked := 0
+	for i := range valCount {
+		idx := int(math.Floor(float64(i)*step + step/2.0))
+		if idx >= len(examples) {
+			idx = len(examples) - 1
+		}
+		for idx < len(examples) && isVal[idx] {
+			idx++
+		}
+		if idx >= len(examples) {
+			for j := len(examples) - 1; j >= 0; j-- {
+				if !isVal[j] {
+					idx = j
+					break
+				}
+			}
+		}
+		if !isVal[idx] {
+			isVal[idx] = true
+			picked++
+		}
+	}
+	if picked == 0 {
+		return examples, nil
+	}
+
+	train = make([]TrainingExample, 0, len(examples)-picked)
+	val = make([]TrainingExample, 0, picked)
+	for i, ex := range examples {
+		if isVal[i] {
+			val = append(val, ex)
+		} else {
+			train = append(train, ex)
+		}
+	}
+	return train, val
 }
 
 // ParseInlineExamples validates and normalizes inline JSON training objects.

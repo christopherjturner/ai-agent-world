@@ -209,3 +209,98 @@ func TestHybridWorkerWithLlamaServerHealthAndGGUF(t *testing.T) {
 		t.Fatalf("unexpected hybrid chat: res=%+v err=%v", chatRes, err)
 	}
 }
+
+func TestRunPodBatchAndTrainOptionsAndRemoteBatchFallback(t *testing.T) {
+	var sawMaskPrompt bool
+	var sawValExamples bool
+	var sawBatchOp bool
+
+	rpMux := http.NewServeMux()
+	rpMux.HandleFunc("POST /run", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Input map[string]any `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch body.Input["op"] {
+		case "train":
+			if mp, ok := body.Input["mask_prompt"].(bool); ok && mp {
+				sawMaskPrompt = true
+			}
+			if ve, ok := body.Input["val_examples"].([]any); ok && len(ve) == 1 {
+				sawValExamples = true
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":     "tr-1",
+				"status": "COMPLETED",
+				"output": map[string]any{
+					"checkpoint_id":     "v1",
+					"final_loss":        0.5,
+					"loss_history":      []float64{1.2, 0.5},
+					"eval_loss":         0.6,
+					"eval_loss_history": []float64{0.9, 0.6},
+				},
+			})
+		case "batch":
+			sawBatchOp = true
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":     "ba-1",
+				"status": "COMPLETED",
+				"output": map[string]any{
+					"results": []map[string]any{
+						{"output": "chat out", "prompt_tokens": 3, "completion_tokens": 2, "finish_reason": "stop"},
+						{"output": "comp out", "prompt_tokens": 2, "completion_tokens": 2, "finish_reason": "stop"},
+					},
+				},
+			})
+		}
+	})
+	rpTS := httptest.NewServer(rpMux)
+	defer rpTS.Close()
+
+	rw := NewRunPodWorker(RunPodConfig{EndpointID: rpTS.URL, PollInterval: 5 * time.Millisecond})
+	mask := true
+	trRes, err := rw.Train(context.Background(), TrainRequest{
+		CheckpointID: "v1",
+		Parent:       "base",
+		Examples:     []TrainingExample{{Text: "a"}},
+		ValExamples:  []TrainingExample{{Text: "val"}},
+		MaskPrompt:   &mask,
+		Epochs:       2,
+	})
+	if err != nil || !sawMaskPrompt || !sawValExamples || trRes.EvalLoss != 0.6 || len(trRes.EvalLossHistory) != 2 {
+		t.Fatalf("unexpected runpod train with eval/mask: res=%+v err=%v mask=%v val=%v", trRes, err, sawMaskPrompt, sawValExamples)
+	}
+
+	items := []BatchItem{
+		{Mode: "chat", Messages: []core.ForgeChatMessage{{Role: "user", Content: "hi"}}},
+		{Mode: "complete", Prompt: "hello"},
+	}
+	bRes, err := rw.Batch(context.Background(), "v1", items)
+	if err != nil || !sawBatchOp || len(bRes) != 2 || bRes[0].Output != "chat out" || bRes[1].Output != "comp out" {
+		t.Fatalf("unexpected runpod batch: res=%+v err=%v saw=%v", bRes, err, sawBatchOp)
+	}
+
+	// RemoteWorker falls back cleanly to sequential chat/complete when /v1/batch returns 404.
+	llamaMux := http.NewServeMux()
+	llamaMux.HandleFunc("POST /v1/batch", func(w http.ResponseWriter, _ *http.Request) {
+		http.NotFound(w, nil)
+	})
+	llamaMux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": "seq chat"}, "finish_reason": "stop"}},
+		})
+	})
+	llamaMux.HandleFunc("POST /v1/completions", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"text": "seq comp", "finish_reason": "stop"}},
+		})
+	})
+	llamaTS := httptest.NewServer(llamaMux)
+	defer llamaTS.Close()
+
+	hw := NewHybridWorker(rw, NewRemoteWorker(llamaTS.URL, "", 5*time.Second), t.TempDir())
+	fbRes, err := hw.Batch(context.Background(), "v1", items)
+	if err != nil || len(fbRes) != 2 || fbRes[0].Output != "seq chat" || fbRes[1].Output != "seq comp" {
+		t.Fatalf("unexpected hybrid fallback batch: res=%+v err=%v", fbRes, err)
+	}
+}

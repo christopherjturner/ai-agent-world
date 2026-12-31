@@ -220,43 +220,97 @@ func OrgLevelRank(level string) (int, bool) {
 
 // ForgeCheckpoint describes a base model or fine-tuned LoRA adapter checkpoint.
 type ForgeCheckpoint struct {
-	ID           string    `json:"id"`
-	Parent       string    `json:"parent,omitempty"`
-	DatasetFile  string    `json:"dataset_file,omitempty"`
-	Examples     int       `json:"examples,omitempty"`
-	CreatedBy    string    `json:"created_by,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	FinalLoss    float64   `json:"final_loss,omitempty"`
-	LossHistory  []float64 `json:"loss_history,omitempty"`
-	Epochs       int       `json:"epochs,omitempty"`
-	LearningRate float64   `json:"learning_rate,omitempty"`
-	LoraR        int       `json:"lora_r,omitempty"`
-	Notes        string    `json:"notes,omitempty"`
-	PlotURL      string    `json:"plot_url,omitempty"`
+	ID              string    `json:"id"`
+	Parent          string    `json:"parent,omitempty"`
+	DatasetFile     string    `json:"dataset_file,omitempty"`
+	Examples        int       `json:"examples,omitempty"`
+	CreatedBy       string    `json:"created_by,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+	FinalLoss       float64   `json:"final_loss,omitempty"`
+	LossHistory     []float64 `json:"loss_history,omitempty"`
+	EvalLoss        float64   `json:"eval_loss,omitempty"`
+	EvalLossHistory []float64 `json:"eval_loss_history,omitempty"`
+	LatestEvalScore *float64  `json:"latest_eval_score,omitempty"`
+	LatestEvalSuite string    `json:"latest_eval_suite,omitempty"`
+	Epochs          int       `json:"epochs,omitempty"`
+	LearningRate    float64   `json:"learning_rate,omitempty"`
+	LoraR           int       `json:"lora_r,omitempty"`
+	Notes           string    `json:"notes,omitempty"`
+	PlotURL         string    `json:"plot_url,omitempty"`
 }
 
 // ForgeJob tracks a single queued/running/completed/failed fine-tuning run.
 type ForgeJob struct {
-	ID           string    `json:"id"`
-	CheckpointID string    `json:"checkpoint_id"`
-	Parent       string    `json:"parent"`
-	DatasetFile  string    `json:"dataset_file,omitempty"`
-	Examples     int       `json:"examples"`
-	RequestedBy  string    `json:"requested_by,omitempty"`
-	Status       string    `json:"status"`
-	Epochs       int       `json:"epochs"`
-	LearningRate float64   `json:"learning_rate"`
-	LoraR        int       `json:"lora_r"`
-	CostUSD      float64   `json:"cost_usd,omitempty"`
-	FinalLoss    float64   `json:"final_loss,omitempty"`
-	Error        string    `json:"error,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	StartedAt    time.Time `json:"started_at,omitempty"`
-	FinishedAt   time.Time `json:"finished_at,omitempty"`
-	DurationSec  float64   `json:"duration_sec,omitempty"`
+	ID             string    `json:"id"`
+	CheckpointID   string    `json:"checkpoint_id"`
+	Parent         string    `json:"parent"`
+	DatasetFile    string    `json:"dataset_file,omitempty"`
+	ValDatasetFile string    `json:"val_dataset_file,omitempty"`
+	Examples       int       `json:"examples"`
+	ValExamples    int       `json:"val_examples,omitempty"`
+	MaskPrompt     bool      `json:"mask_prompt,omitempty"`
+	RequestedBy    string    `json:"requested_by,omitempty"`
+	Status         string    `json:"status"`
+	Epochs         int       `json:"epochs"`
+	LearningRate   float64   `json:"learning_rate"`
+	LoraR          int       `json:"lora_r"`
+	CostUSD        float64   `json:"cost_usd,omitempty"`
+	FinalLoss      float64   `json:"final_loss,omitempty"`
+	EvalLoss       float64   `json:"eval_loss,omitempty"`
+	Error          string    `json:"error,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	StartedAt      time.Time `json:"started_at,omitempty"`
+	FinishedAt     time.Time `json:"finished_at,omitempty"`
+	DurationSec    float64   `json:"duration_sec,omitempty"`
 }
 
-// ForgeState summarizes the Model Forge lab, checkpoints, active deployment, and jobs.
+// ForgeEvalCase defines a single chat or completion evaluation prompt and optional graders.
+type ForgeEvalCase struct {
+	ID               string             `json:"id,omitempty"`
+	Name             string             `json:"name,omitempty"`
+	Mode             string             `json:"mode,omitempty"`
+	Messages         []ForgeChatMessage `json:"messages,omitempty"`
+	Prompt           string             `json:"prompt,omitempty"`
+	ExpectedContains []string           `json:"expected_contains,omitempty"`
+	Forbidden        []string           `json:"forbidden,omitempty"`
+	ExpectedExact    string             `json:"expected_exact,omitempty"`
+	ExpectedRegex    string             `json:"expected_regex,omitempty"`
+	Temperature      *float64           `json:"temperature,omitempty"`
+	MaxTokens        int                `json:"max_tokens,omitempty"`
+}
+
+// ForgeEvalCaseResult records the output and optional grading verdict for one eval case.
+type ForgeEvalCaseResult struct {
+	ID               string `json:"id,omitempty"`
+	Name             string `json:"name,omitempty"`
+	Mode             string `json:"mode,omitempty"`
+	Output           string `json:"output"`
+	Passed           *bool  `json:"passed,omitempty"`
+	Reason           string `json:"reason,omitempty"`
+	PromptTokens     int64  `json:"prompt_tokens,omitempty"`
+	CompletionTokens int64  `json:"completion_tokens,omitempty"`
+	FinishReason     string `json:"finish_reason,omitempty"`
+}
+
+// ForgeEvalRun records a completed or externally submitted evaluation run for a checkpoint.
+type ForgeEvalRun struct {
+	ID           string                `json:"id"`
+	CheckpointID string                `json:"checkpoint_id"`
+	Suite        string                `json:"suite"`
+	SuiteFile    string                `json:"suite_file,omitempty"`
+	RequestedBy  string                `json:"requested_by,omitempty"`
+	Passed       int                   `json:"passed"`
+	Graded       int                   `json:"graded"`
+	Total        int                   `json:"total"`
+	Score        float64               `json:"score"`
+	Metrics      map[string]float64    `json:"metrics,omitempty"`
+	Notes        string                `json:"notes,omitempty"`
+	DurationSec  float64               `json:"duration_sec,omitempty"`
+	CreatedAt    time.Time             `json:"created_at"`
+	Results      []ForgeEvalCaseResult `json:"results,omitempty"`
+}
+
+// ForgeState summarizes the Model Forge lab, checkpoints, active deployment, jobs, and evals.
 type ForgeState struct {
 	Enabled          bool              `json:"enabled"`
 	Provider         string            `json:"provider,omitempty"`
@@ -269,6 +323,7 @@ type ForgeState struct {
 	WorkerInfo       string            `json:"worker_info,omitempty"`
 	Checkpoints      []ForgeCheckpoint `json:"checkpoints,omitempty"`
 	Jobs             []ForgeJob        `json:"jobs,omitempty"`
+	Evals            []ForgeEvalRun    `json:"evals,omitempty"`
 }
 
 // ForgeChatMessage is a single message turn sent to a Forge checkpoint.

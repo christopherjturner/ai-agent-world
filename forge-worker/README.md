@@ -3,9 +3,12 @@
 Standalone LoRA training + hot-swap inference worker for `ai-agent-world` Forge.
 Defaults to **`Qwen/Qwen2.5-1.5B`** (with automatic ChatML template fallback for raw base models).
 
-## Option 1: RunPod Serverless (Easiest to Manage)
+## Option 1: RunPod Serverless (Recommended — Least Friction)
 
+All-in-one training + PEFT hot-swap inference + batched evals (`op: "batch"`).
 Scales to `$0/hr` when idle and keeps adapters + cached model weights on a Network Volume.
+Supports `mask_prompt` (assistant-only loss masking), `val_examples` / `val_split` (per-epoch `eval_loss`), and strict parent checkpoint lineage checks.
+Forge skips periodic health pings in RunPod Serverless mode so endpoints scale to zero cleanly; pass `GET /api/forge/status?refresh=1` to probe on demand.
 
 1. Create a **10–20 GB RunPod Network Volume** (e.g. `forge-vol`).
 2. Build & push the Serverless image from the repo root:
@@ -34,26 +37,13 @@ Scales to `$0/hr` when idle and keeps adapters + cached model weights on a Netwo
    }
    ```
 
-### Optional Hybrid Mode (RunPod Serverless Train + Local `llama-server` Inference)
+### Note on Hybrid Mode (`inference_url` + Local `llama-server`)
 
-To keep chat/evals 100% local and free on CPU/iGPU while offloading training to RunPod Serverless, set `inference_url` to your local `llama-server`:
+Forge still supports setting `inference_url` to point chat/complete/evals at a separate OpenAI-compatible server (e.g. a local `llama-server` for serving a **static** base or pre-converted GGUF model). However, for iterative multi-checkpoint training and evals, all-in-one RunPod Serverless (Option 1) or running `server.py` locally (Option 3) has much less friction:
 
-```json
-{
-  "forge": {
-    "enabled": true,
-    "provider": "runpod",
-    "runpod_endpoint_id": "<your-endpoint-id>",
-    "inference_url": "http://127.0.0.1:8081",
-    "api_key_env": "RUNPOD_API_KEY",
-    "base_model": "Qwen/Qwen2.5-1.5B",
-    "train_cost_usd": 0.02,
-    "promote_min_level": "lead",
-    "machine_slot": "spark"
-  }
-}
-```
-If the training endpoint returns `gguf_base64`, Forge persists `<data_dir>/forge/adapters/<ckpt>.gguf` automatically.
+- `server.py` does **not** convert LoRA adapters to GGUF or return `gguf_base64` (a rank-16 fp16 LoRA for `Qwen2.5-1.5B` is ~37 MB / ~49 MB base64, exceeding RunPod Serverless's 20 MB response limit).
+- `llama-server` only loads `--lora` files passed at startup and does not hot-load newly trained `.gguf` adapters by the OpenAI `model` field without restarting.
+- For local `llama-server` inference against a single static model, `RemoteWorker.Batch` automatically falls back to sequential `/v1/chat/completions` and `/v1/completions` calls when `/v1/batch` returns `404`.
 
 ## Option 2: RunPod GPU Pod (FastAPI HTTP)
 

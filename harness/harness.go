@@ -23,6 +23,7 @@ import (
 	"ai-agent-world/config"
 	"ai-agent-world/core"
 	"ai-agent-world/forge"
+	"ai-agent-world/library"
 	"ai-agent-world/proto"
 	"ai-agent-world/sandbox"
 	"ai-agent-world/store"
@@ -52,16 +53,17 @@ type Options struct {
 // Harness orchestrates the container network, Hub, messaging, async runners,
 // persistence, pause/resume gate, goals, and periodic chronicles.
 type Harness struct {
-	cfg         config.Config
-	rt          sandbox.Runtime
-	evStore     store.EventStore
-	chron       *chronicle.Generator
-	bus         *bus.Bus
-	chat        *chat.Service
-	gate        *agent.WorldGate
-	bridges     *sandbox.BridgeManager
-	forgeBridge *sandbox.BridgeManager
-	opts        Options
+	cfg           config.Config
+	rt            sandbox.Runtime
+	evStore       store.EventStore
+	chron         *chronicle.Generator
+	bus           *bus.Bus
+	chat          *chat.Service
+	gate          *agent.WorldGate
+	bridges       *sandbox.BridgeManager
+	forgeBridge   *sandbox.BridgeManager
+	libraryBridge *sandbox.BridgeManager
+	opts          Options
 
 	statePath string
 	hubDir    string
@@ -71,6 +73,7 @@ type Harness struct {
 	meta          core.WorldMeta
 	hubID         string
 	forge         *forge.Service
+	library       *library.Service
 	runners       map[core.AgentID]*agent.Runner
 	savedRunners  map[core.AgentID]store.SavedAgent
 	containerIDs  map[core.AgentID]string
@@ -766,6 +769,38 @@ func (h *Harness) Start(ctx context.Context) error {
 			}
 			h.forgeBridge.Start(h.runCtx, core.AgentID("_hub_forge"), info.ID)
 		}
+		if h.cfg.Library.Enabled {
+			libSvc, lerr := library.NewService(library.Options{
+				Config:  h.cfg.Library,
+				DataDir: filepath.Join(h.hubDir, "library"),
+				OnEvent: func(_ core.AgentID, actorName, summary string, data map[string]any) {
+					if actorName == "" {
+						actorName = "hub"
+					}
+					h.bus.Publish(core.Event{
+						Type:      core.EventHubActivity,
+						ActorName: actorName,
+						Scope:     core.ScopeGlobal,
+						Summary:   fmt.Sprintf("[library] %s: %s", actorName, summary),
+						Data:      data,
+					})
+				},
+			})
+			if lerr != nil {
+				return fmt.Errorf("init library: %w", lerr)
+			}
+			h.mu.Lock()
+			h.library = libSvc
+			h.mu.Unlock()
+			h.libraryBridge = sandbox.NewBridgeManager(h.rt, sandbox.BridgeSpec{
+				User:    "1000:1000",
+				Command: []string{"/usr/local/bin/wmsg-bridge", "-socket", "/tmp/library.sock"},
+			}, libSvc.HandleBridgeRequest)
+			if h.opts.LogFn != nil {
+				h.libraryBridge.SetLogger(h.opts.LogFn)
+			}
+			h.libraryBridge.Start(h.runCtx, core.AgentID("_hub_library"), info.ID)
+		}
 	}
 
 	takenNames := []string{}
@@ -1020,6 +1055,9 @@ func (h *Harness) Stop() error {
 	if h.forgeBridge != nil {
 		h.forgeBridge.Close()
 	}
+	if h.libraryBridge != nil {
+		h.libraryBridge.Close()
+	}
 	if f := h.Forge(); f != nil {
 		f.Stop()
 	}
@@ -1069,6 +1107,7 @@ func (h *Harness) resetPrevious(ctx context.Context) {
 		_ = os.Remove(h.statePath)
 	}
 	_ = os.RemoveAll(h.cfg.SoulsDir())
+	_ = os.RemoveAll(h.cfg.ForgeDataDir())
 }
 
 // AgentSouls returns current SOUL.md metadata for all active and saved offline agents.

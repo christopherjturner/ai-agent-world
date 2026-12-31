@@ -593,8 +593,20 @@ func TestMachineBackendAndToolAllowlistAndForgePrompt(t *testing.T) {
 		t.Fatalf("expected system+user messages sent to ChatFn, got %+v", lastMsgs)
 	}
 	dec2, err := mb.Decide(context.Background(), agent.TurnContext{Step: 2})
-	if err != nil || dec2.Action.Kind != agent.ActionWait {
-		t.Fatalf("expected wait on step 2, got %+v err=%v", dec2, err)
+	if err != nil || dec2.Action.Kind != agent.ActionWait || dec2.Action.WakeOn != "mention" {
+		t.Fatalf("expected wait with wake_on=mention on step 2, got %+v err=%v", dec2, err)
+	}
+
+	// Changing ActiveCheckpoint clears prior conversation history.
+	if _, err := mb.Decide(context.Background(), agent.TurnContext{
+		Step:     1,
+		Forge:    core.ForgeState{ActiveCheckpoint: "v2"},
+		Messages: []core.Message{{ID: 2, Channel: "general", FromName: "Bob", Body: "Hey @Spark!"}},
+	}); err != nil {
+		t.Fatalf("Decide after promote: %v", err)
+	}
+	if len(lastMsgs) != 2 {
+		t.Fatalf("expected history reset on checkpoint change (system+user only), got %d msgs: %+v", len(lastMsgs), lastMsgs)
 	}
 
 	// Forge state block & hash.
